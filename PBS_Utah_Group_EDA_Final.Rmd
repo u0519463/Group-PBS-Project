@@ -1,0 +1,757 @@
+---
+title: "PBS Utah Donor Response — Exploratory Data Analysis"
+subtitle: "IS 6813 Capstone · Group EDA Notebook"
+author: "Taylor Hatch and Heidi Hatch"
+date: "`r format(Sys.Date(), '%B %d, %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 2
+    number_sections: true
+    code_folding: show
+    df_print: kable
+    theme: flatly
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE, warning = FALSE, message = FALSE,
+  fig.width = 8, fig.height = 4.2, dpi = 110, fig.align = "center"
+)
+```
+
+# Summary
+
+PBS Utah wants to know **who to ask for donations, and how**. The plan is a model that scores each person's chance of giving next year. This notebook explores the data before that model is built.
+
+**The short version: past giving predicts future giving better than anything else, and the hard part is finding new donors, not keeping current ones.**
+
+- **Payment data is clean.** The supporting files are messier, and 58 of their 129 columns are placeholders.
+- **Giving is growing.** About 30,800 paying IDs in FY2021 grew to 38,200 in FY2026, and dollars grew from about $3.0M to $4.27M. The typical payment stayed at $6.
+- **Two very different groups.** About 79% of this year's donors give again, but only 4–7% of non-donors start giving.
+- **Soft credits count as giving.** People who give through donor-advised funds have no payment of their own, so the target includes soft credits. Revenue still counts payments only.
+- **Some columns already know the answer** (sustainer flag, giving group, lifetime giving). They must be dropped or rebuilt from payments.
+- **Not much else helps.** Demographics add little. Passport viewing (how much people watch, or a drop in viewing) does not predict lapse among current donors. The officer-outreach experiment shows no clear effect.
+
+# Goal and data rules
+
+Each section answers one question about the data and ends with a short **Takeaway** or findings list. The last section turns them into a modeling plan. Results are associations, not causes, except for the one randomized experiment.
+
+Rules from the data dictionary:
+
+- Three files are too big for Excel (over 1,048,576 rows), so we use R.
+- Fiscal years run July–June. FY2026 (Jul 2025–Jun 2026) is complete.
+- **Revenue** counts payments only. A **soft credit** (for example, a gift made through a donor-advised fund) is not extra revenue, but the data dictionary counts it as that person's giving, so it counts toward the target and giving history.
+- Legacy rows can list several household members, so we never sum gifts after splitting them out by person.
+- Snapshot fields (sustainer flag, major-donor class, age) describe people *today*, not in past years.
+- Train/test splits go by time or by household, never randomly by row.
+
+```{r libs}
+library(data.table)   # fast for the multi-million-row files
+library(ggplot2)
+library(scales)
+library(knitr)
+
+data_dir <- "data"    # the ten CSVs live here
+
+# fiscal year: July 2025 -> FY2026
+fy_of <- function(d) as.integer(year(d) + (month(d) >= 7L))
+
+pal  <- c(blue = "#2a78d6", orange = "#eb6834", aqua = "#1baf7a", grey = "#9a9893")
+theme_set(theme_minimal(base_size = 11) +
+            theme(panel.grid.minor = element_blank(),
+                  plot.title = element_text(face = "bold"),
+                  plot.title.position = "plot"))
+pct <- function(x, d = 1) percent(x, accuracy = 10^-d)
+clean_names <- function(x) gsub("^_|_$", "", gsub("[^a-z0-9]+", "_", tolower(x)))
+```
+
+# The data files
+
+**What this shows:** how big each file is and what one row means. Files marked YES in the third column are too big for Excel.
+
+```{r load}
+rd <- function(f, ...) fread(file.path(data_dir, f), na.strings = c("", "NA"), ...)
+
+con     <- rd("constituents_w_memberships.csv"); setnames(con, clean_names(names(con)))
+unite   <- rd("unite_payments.csv")
+legacy  <- rd("team_approach_legacy_payments.csv")
+cm      <- rd("campaign_members.csv")
+codes   <- rd("campaign_codes.csv");  setnames(codes, clean_names(names(codes)))
+pv      <- rd("passport_viewing.csv")
+soft    <- rd("soft_credits.csv");    setnames(soft, clean_names(names(soft)))
+cult    <- rd("cultivation.csv")
+port    <- rd("officer_portfolios.csv")
+
+tabs <- list(constituents = con, unite_payments = unite, legacy_payments = legacy,
+             campaign_members = cm, campaign_codes = codes, passport_viewing = pv,
+             soft_credits = soft, cultivation = cult, officer_portfolios = port)
+
+grain <- c(
+  constituents       = "one person (snapshot)",
+  unite_payments     = "one payment, FY2021–FY2026 (current system)",
+  legacy_payments    = "one payment, FY1984–FY2020 (old system)",
+  campaign_members   = "one person × campaign × year",
+  campaign_codes     = "one campaign (lookup)",
+  passport_viewing   = "one person × year × genre",
+  soft_credits       = "one soft credit",
+  cultivation        = "one person × year in an officer portfolio",
+  officer_portfolios = "one officer portfolio")
+data.table(file = names(tabs),
+           rows  = comma(sapply(tabs, nrow)),
+           columns = sapply(tabs, ncol),
+           too_big_for_excel = ifelse(sapply(tabs, nrow) > 1048576, "YES", ""),
+           one_row_is = grain[names(tabs)]) |>
+  kable(caption = "Each file: size and what one row represents")
+```
+
+The **constituent ID** (like `S00012345`) links the files, though it has different names (`donor_id` in Unite, `constituent_id_1` in legacy, `synthetic_id` in cultivation). It is a clean one-row-per-person key, and about 9% of people list a spouse.
+
+**Takeaway.** Everything in this analysis comes back to one question about one person: will they give next year? So every file gets summarized to that level.
+
+# Data quality
+
+## Placeholder columns
+
+**What this shows:** for each file, how many columns are real versus empty or constant. The data is synthetic (made up to protect privacy), so many columns hold the same dummy value on every row.
+
+```{r constant-cols}
+audit <- function(dt) data.table(column = names(dt),
+                                 n_distinct = sapply(dt, uniqueN, na.rm = TRUE),
+                                 pct_missing = sapply(dt, function(x) mean(is.na(x))))
+aud <- rbindlist(lapply(names(tabs), function(n) cbind(table = n, audit(tabs[[n]]))))
+aud[, status := fcase(pct_missing == 1, "all missing",
+                      n_distinct <= 1 & pct_missing < 0.01, "constant",
+                      default = "useful")]
+dcast(aud, table ~ status, fun.aggregate = length, value.var = "column") |>
+  kable(caption = "Number of columns per file, by whether they carry information")
+
+# drop the useless columns
+for (n in names(tabs)) {
+  dead <- aud[table == n & status != "useful", column]
+  if (length(dead)) tabs[[n]][, (dead) := NULL]
+}
+con <- tabs$constituents; unite <- tabs$unite_payments; legacy <- tabs$legacy_payments
+cm <- tabs$campaign_members; codes <- tabs$campaign_codes
+```
+
+`r aud[status != "useful", .N]` of `r nrow(aud)` columns are useless, and we drop them. The biggest loss is in `campaign_codes`: only `communication_method` (Mail, Email, Digital…) is real, so we can compare channels but not campaign types or audiences.
+
+## IDs that don't link
+
+**What this shows:** what kind of ID appears in each file, and how many rows (and dollars) belong to real people versus placeholders.
+
+```{r id-linkage}
+id_type <- function(x) fcase(grepl("^S\\d", x), "person (S...)",
+                             grepl("^SYN-ORPHAN", x), "orphan (no donor)",
+                             grepl("^SYN-ORG", x), "organization",
+                             grepl("^SYN-ND", x), "prospect (not in constituents)",
+                             is.na(x), "missing", default = "other")
+link <- rbind(
+  unite[, .(rows = .N, dollars = sum(payment_amount)), by = .(type = id_type(donor_id))][, file := "unite_payments"],
+  legacy[, .(rows = .N, dollars = sum(payment_amount)), by = .(type = id_type(constituent_id_1))][, file := "legacy_payments"],
+  cm[, .(rows = .N, dollars = NA_real_), by = .(type = id_type(constituent_id))][, file := "campaign_members"])
+link[, share := pct(rows / sum(rows)), by = file]
+link[, .(file, id_type = type, rows = comma(rows), share_of_file = share, dollars = dollar(dollars, accuracy = 1))] |>
+  kable(caption = "Who each payment or campaign row belongs to")
+```
+
+- Every real person ID matches the constituent file, so joins work.
+- About 2% of Unite payments and 18% of legacy payments have no person attached, so they can't feed person-level history.
+- The campaign file includes **`r comma(cm[grepl("^SYN-ND", constituent_id), uniqueN(constituent_id)])` prospects who aren't in the constituent file**, so that file is "everyone with a donor record," not "everyone PBS Utah contacted."
+
+## Payments are clean; amounts are small
+
+**What this shows:** counts of possible problems. Small numbers are good.
+
+```{r dups}
+data.table(
+  check = c("Missing donor ID (Unite)", "Missing date (Unite)", "Missing amount (Unite)", "Negative amount (Unite)",
+            "$0 payments (Unite)", "Exact duplicate payment rows", "Duplicate campaign memberships",
+            "Duplicate soft-credit IDs", "Empty constituent records"),
+  rows = comma(c(unite[is.na(donor_id), .N], unite[is.na(credit_date), .N], unite[is.na(payment_amount), .N],
+                 unite[payment_amount < 0, .N], unite[payment_amount == 0, .N], sum(duplicated(unite)),
+                 sum(duplicated(cm[, .(constituent_id, marketing_code, campaign_start_date)])),
+                 sum(duplicated(soft$credit_id)), con[is.na(gender) & is.na(age), .N]))) |>
+  kable(caption = "Data-quality checks (rows affected)")
+```
+
+The payment table is very clean. We drop the few $0 payments and empty records, and remove duplicate campaign rows before counting.
+
+**What this shows:** how big payments are. Each bar counts payments of about the same size. The x-axis is a log scale (each step is 10× larger), because on a normal scale almost every payment would pile into one bar at the left.
+
+```{r amount-dist, fig.height=3.6}
+ggplot(unite[payment_amount > 0], aes(payment_amount)) +
+  geom_histogram(bins = 60, fill = pal["blue"], color = "white", linewidth = 0.2) +
+  scale_x_log10(labels = dollar) + scale_y_continuous(labels = comma) +
+  labs(title = "How big are payments? Most are $5–$20",
+       subtitle = "Each bar = number of payments of that size (log scale)",
+       x = "Payment amount", y = "Number of payments")
+amt <- unite[payment_amount > 0, payment_amount]
+amt_stats <- list(pct_recurring = unite[payment_amount > 0, mean(pledge_gift_type == "Recurring")],
+                  n_five = sum(amt == 5), n_total = length(amt), mean = mean(amt), median = median(amt), max = max(amt))
+```
+
+Most rows are monthly installments: `r pct(amt_stats$pct_recurring, 0)` of payments are recurring, and `r comma(amt_stats$n_five)` of the `r comma(amt_stats$n_total)` rows are exactly $5. These are single payments, not yearly totals ($5 a month is $60 a year). A few huge gifts (up to `r dollar(amt_stats$max)`) pull the mean (`r dollar(amt_stats$mean, accuracy = 0.01)`) well above the median (`r dollar(amt_stats$median)`).
+
+**Why this matters for modeling:**
+
+- **Use medians or log amounts** to describe typical giving, not averages.
+- **Don't feed raw amounts to a model.** A few huge gifts would dominate, so we bin or cap them.
+- **Row counts mostly measure payment plans** (a monthly donor makes 12 rows, a one-time donor 1), so we aggregate to yearly totals plus a "recurring" flag.
+
+# Giving over time
+
+**What this shows:** dollars per fiscal year from the old system (grey) and the current system (blue). The dashed line is when the systems switch.
+
+```{r timeline-plot, fig.height=3.8}
+unite[, credit_date := as.IDate(credit_date)]; unite[, fy := fy_of(credit_date)]
+legacy[, gift_date := as.IDate(gift_date)];    legacy[, fy := fy_of(gift_date)]
+
+yearly <- rbind(
+  legacy[, .(dollars = sum(payment_amount)), by = fy][, system := "Legacy (old system)"],
+  unite[payment_amount > 0, .(dollars = sum(payment_amount)), by = fy][, system := "Unite (current system)"])
+
+ggplot(yearly[fy >= 2000], aes(fy, dollars / 1e6, fill = system)) +
+  geom_col(width = 0.8) +
+  geom_vline(xintercept = 2020.5, linetype = 2, color = "grey40") +
+  scale_fill_manual(values = unname(pal[c("grey", "blue")])) +
+  scale_y_continuous(labels = label_dollar(suffix = "M")) +
+  labs(title = "Dollars given per fiscal year, by payment system",
+       subtitle = "Old system ends June 2020, Unite starts July 2020, no overlap",
+       x = "Fiscal year", y = "Dollars", fill = NULL) +
+  theme(legend.position = "top")
+```
+
+- The two systems **hand off cleanly** on July 1, 2020, so we can combine them into one history.
+- Campaign data only gives the **year** someone was solicited, not the date, so we can't tell if a same-year solicitation came before or after a gift.
+
+**What this shows:** in the current system, how many IDs paid each year (top) and total dollars (bottom).
+
+```{r fy-trend, fig.height=4.4}
+fy_sum <- unite[payment_amount > 0, .(donors = uniqueN(donor_id), revenue = sum(payment_amount),
+                                      median_payment = as.numeric(median(payment_amount))), by = fy][order(fy)]
+fy_sum[, .(fiscal_year = fy, paying_ids = comma(donors), dollars = dollar(revenue, accuracy = 1),
+           median_payment = dollar(median_payment))] |>
+  kable(caption = "Current system by fiscal year")
+fl <- melt(fy_sum, id.vars = "fy", measure.vars = c("donors", "revenue"))
+fl[, variable := factor(variable, c("donors", "revenue"), c("Number of paying IDs", "Total payment dollars"))]
+ggplot(fl, aes(fy, value)) +
+  geom_line(color = pal["blue"], linewidth = 1) + geom_point(color = pal["blue"], size = 2.4) +
+  facet_wrap(~variable, ncol = 1, scales = "free_y") +
+  scale_y_continuous(labels = label_number(scale_cut = cut_short_scale())) +
+  labs(title = "More people are paying, and total dollars rise with them",
+       subtitle = "FY2026 is the highest year on both measures", x = "Fiscal year", y = NULL)
+```
+
+The median payment stays at $6, so growth comes from **more people paying**, not bigger typical gifts. FY2026 jumps about 27% in dollars, so the year we predict looks different from the years we train on.
+
+**What this shows:** how concentrated giving is. Donors are sorted largest to smallest along the x-axis; the line shows the share of all dollars they gave. The further the line bows above the dashed diagonal, the more concentrated the giving.
+
+```{r concentration, fig.height=3.8}
+don <- unite[grepl("^S\\d", donor_id) & payment_amount > 0, .(total = sum(payment_amount)), by = donor_id]
+setorder(don, -total)
+don[, `:=`(donor_pct = seq_len(.N) / .N, cum_share = cumsum(total) / sum(total))]
+conc <- c(top1 = don[donor_pct <= .01, sum(total)] / sum(don$total),
+          top10 = don[donor_pct <= .10, sum(total)] / sum(don$total))
+ggplot(don, aes(donor_pct, cum_share)) +
+  geom_line(color = pal["blue"], linewidth = 1) +
+  geom_abline(slope = 1, intercept = 0, linetype = 2, color = "grey50") +
+  scale_x_continuous(labels = percent) + scale_y_continuous(labels = percent) +
+  labs(title = "A small share of donors gives a large share of the dollars (FY2021–FY2026)",
+       subtitle = "Dashed line = if everyone gave the same amount",
+       x = "Share of donors (largest givers first)", y = "Share of total dollars")
+
+all_ids <- unite[payment_amount > 0, .(total = sum(payment_amount)), by = donor_id][order(-total)]
+all_ids[, p := seq_len(.N) / .N]
+big3 <- all_ids[!grepl("^S\\d", donor_id)]
+```
+
+The top 1% of people give about `r pct(conc["top1"])` of dollars and the top 10% about `r pct(conc["top10"])`. **Watch the IDs:** if non-person IDs are left in, the top 1% looks like `r pct(all_ids[p <= .01, sum(total)] / sum(all_ids$total))`, because just `r nrow(big3)` placeholder IDs (`r paste(big3$donor_id, collapse = ", ")`) hold `r dollar(sum(big3$total), accuracy = 1)`. Those are bundles of gifts with no named person, so we leave them out of donor-level views.
+
+# What we're predicting
+
+**Target:** did the person make at least one payment in the **next** fiscal year? Features can only use data through the end of the current year. We build this for five year-pairs (FY21→22 through FY25→26); the last pair is the test case.
+
+```{r gift-table}
+# yearly giving per person, from both systems
+g_unite <- unite[grepl("^S\\d", donor_id) & payment_amount > 0,
+                 .(cid = donor_id, fy, amt = payment_amount, recurring = pledge_gift_type == "Recurring")]
+
+# legacy: one gift can list several household members. Splitting it out gives each
+# person credit (fine for person features) but must never be summed as revenue.
+id_cols <- grep("^constituent_id_", names(legacy), value = TRUE)
+legacy[, gift_row := .I]
+g_leg <- melt(legacy[, c("gift_row", id_cols, "fy", "payment_amount", "gift_kind"), with = FALSE],
+              measure.vars = id_cols, value.name = "cid", na.rm = TRUE)[
+  , .(gift_row, cid, fy, amt = payment_amount, recurring = gift_kind == "Sustaining")]
+linked <- unique(g_leg$gift_row)
+data.table(way_of_adding = c("Each linked legacy gift counted once (correct)", "Same gifts summed after splitting by person (double counted)"),
+           dollars = dollar(c(sum(legacy[linked, payment_amount]), sum(g_leg$amt)))) |>
+  kable(caption = "Why legacy gifts must not be summed after splitting")
+
+gfy_pay <- rbind(g_unite, g_leg[, !"gift_row"])[, .(amt = sum(amt), recurring = any(recurring)), by = .(cid, fy)]
+
+# soft credits: a gift made through a donor-advised fund or sponsor is paid by the organization but
+# credited to the person. It counts as that person's giving (not as extra revenue).
+g_soft <- soft[, .(cid = soft_credit_constituent_id, fy = fy_of(as.IDate(credit_date)), amt = credit_amount, recurring = FALSE)]
+gfy <- rbind(gfy_pay, g_soft)[, .(amt = sum(amt), recurring = any(recurring)), by = .(cid, fy)]
+
+# population: drop empty / organization records; keep never-givers
+con <- con[!(is.na(gender) & is.na(age)) & constituent_type != "Organization"]
+gave <- function(t) con$constituent_id %chin% gfy[fy == t, cid]
+con[, `:=`(gave25 = gave(2025), gave26 = gave(2026))]
+```
+
+**What this shows:** splitting a household gift across its members and then adding it up counts the same dollars twice (about $250K extra). So legacy rows are split by person only to build person-level history.
+
+## Why soft credits count in the target
+
+A person who gives through a donor-advised fund (DAF) or sponsor has no payment of their own: the payment belongs to the organization (`SYN-ORG-DAF`, `SYN-ORG-SOFT`) and the person gets a **soft credit**. If we looked at payments only, those people would be scored as non-donors.
+
+**What this shows:** for each year, the people who gave *only* through a soft credit (they would be mislabeled as non-donors under a payments-only target), and what they did the next year compared with everyone else who had no giving that year.
+
+```{r soft-target}
+soft_only <- function(t) con$constituent_id %chin% g_soft[fy == t, cid] & !(con$constituent_id %chin% gfy_pay[fy == t, cid])
+st <- rbindlist(lapply(2021:2025, function(t) {
+  so <- soft_only(t); none <- !gave(t)
+  data.table(fiscal_year = t, givers_with_payments_only_def = comma(sum(con$constituent_id %chin% gfy_pay[fy == t, cid])),
+             soft_credit_only = comma(sum(so)),
+             soft_only_gave_next_year = pct(mean(gave(t + 1)[so])),
+             no_giving_gave_next_year = pct(mean(gave(t + 1)[none])))
+}))
+st |> kable(col.names = c("Fiscal year", "People with a payment", "People with only a soft credit",
+                          "Soft-credit-only: gave next year", "No giving at all: gave next year"),
+            caption = "People who give only through soft credits look like donors, not non-donors")
+```
+
+Soft-credit-only people are a small group (a few hundred a year, under 1% of givers), so the overall rates barely move. But they behave like donors: roughly two in three give again the next year, versus about 4–7% of people with no giving at all. Scoring them as non-donors would teach the model the wrong lesson, so **we include soft credits in the target and in the giving history** (gave this year, years given, lifetime dollars). Soft credits stay out of the **revenue** charts, which count payments only.
+
+**What this shows:** for each year-pair, the share of people who gave next year, split into people who gave this year (top line) and people who did not (bottom line).
+
+```{r transitions, fig.height=3.4}
+trans <- rbindlist(lapply(2021:2025, function(t) {
+  a <- gave(t); b <- gave(t + 1)
+  data.table(transition = paste0("FY", t, "→FY", t + 1),
+             group = c("Gave this year", "Didn't give this year"),
+             rate_next = c(mean(b[a]), mean(b[!a])))
+}))
+ggplot(trans, aes(transition, rate_next, color = group, group = group)) +
+  geom_line(linewidth = 1) + geom_point(size = 2.6) +
+  geom_text(aes(label = pct(rate_next)), vjust = -0.9, size = 3, show.legend = FALSE) +
+  scale_color_manual(values = unname(pal[c("orange", "blue")])) +
+  scale_y_continuous(labels = percent, limits = c(0, 1)) +
+  labs(title = "Share of people who give next year",
+       subtitle = "Past donors (top) vs past non-donors (bottom), each year-pair",
+       x = NULL, y = "Gave next year", color = NULL) +
+  theme(legend.position = "top")
+```
+
+`r pct(mean(con$gave26))` of people gave in FY2026, but that hides two very different groups:
+
+- **This year's donors:** about 79% give again (retention).
+- **This year's non-donors:** only 4–7% give next year (acquisition). This is the hard part, and where a model helps most. The rate jumped to 7.4% in FY2026 (vs about 4.5%), so a model trained on earlier years may under-predict it.
+
+**Takeaway.** Two rules for modeling: evaluate donors and non-donors separately, and split the data by time (or household), never randomly.
+
+# Leakage: columns that already know the answer
+
+The constituent file is a snapshot taken **after** FY2026, so some columns were updated after the gifts we are trying to predict.
+
+**What this shows:** how often each snapshot column matches what actually happened in FY2026. Values near 0% or 100% mean the column gives away the answer.
+
+```{r leak}
+rec26   <- gfy[fy == 2026 & recurring == TRUE, cid]
+first26 <- con[gave26 & !(constituent_id %chin% gfy[fy <= 2025, cid])]   # first gift ever in FY2026
+data.table(
+  check = c("Sustainer flag matches FY2026 recurring giving",
+            "Committed amount > 0 matches FY2026 recurring giving",
+            "People in the 'ND' (non-donor) giving group who gave in FY2026",
+            "First-time FY2026 donors who already show lifetime giving",
+            "First-time FY2026 donors typed 'Donors'",
+            "First-time FY2026 donors with gender 'Unknown'"),
+  share = pct(c(mean(con$sustainer_pbs_utah == (con$constituent_id %chin% rec26)),
+                mean((con$prospect_committed_giving_amount_uofu > 0) == (con$constituent_id %chin% rec26)),
+                con[annual_giving_group == "ND", mean(gave26)],
+                mean(first26$lifetime_uofu_fundraising > 0),
+                mean(first26$constituent_type == "Donors"),
+                mean(first26$gender == "Unknown")))) |>
+  kable(caption = "Do snapshot columns already contain FY2026 giving?")
+```
+
+- The **sustainer flag and committed amount** match FY2026 giving 100% of the time. They basically *are* the answer.
+- **Giving group "ND"** means 0% gave in FY2026. It was assigned after the fact.
+- **Lifetime giving** already includes FY2026.
+- **Constituent type and gender** change when someone gives: most brand-new donors are typed "Donors" with gender "Unknown," because the record was created when the gift came in.
+
+**What this shows:** what we do with each column.
+
+```{r leak-verdict}
+data.table(
+  column = c("sustainer_pbs_utah", "prospect_committed_giving_amount_uofu", "annual_giving_group",
+             "lifetime_uofu_fundraising", "major_donor_class_pbs_utah", "constituent_type, gender",
+             "age", "state, ZIP, marital status"),
+  decision = c("Drop", "Drop", "Drop", "Drop (rebuild from payments)", "Drop for past years",
+               "Use with caution", "Use, shifted back to each year", "Use")) |>
+  kable(caption = "Decision for each constituent column")
+```
+
+**Takeaway.** If a column was updated after the gift, the model can't use it. That rules out the sustainer flag, giving group and lifetime giving. Even age needs to be adjusted to each year.
+
+# Past giving
+
+For each year, we build one row per person with their giving history up to that year and whether they gave the next year.
+
+```{r panel}
+cm[, campaign_start_date := as.IDate(campaign_start_date)]
+cm_dedup <- unique(cm[grepl("^S\\d", constituent_id)], by = c("constituent_id", "marketing_code", "campaign_start_date"))
+cm_fy <- cm_dedup[, .(n_sol = .N), by = .(cid = constituent_id, fy = fy_of(campaign_start_date))]
+pv_fy <- pv[, .(titles = sum(titles_viewed)), by = .(cid = constituent_id, fy = fiscal_year)]
+
+panel <- rbindlist(lapply(2021:2025, function(t) {
+  p <- con[, .(cid = constituent_id, age = age - (2026L - t), address_state, marital_status)]  # age shifted back
+  h <- gfy[fy <= t, .(last_fy = max(fy), n_years_5 = sum(fy > t - 5), first_fy = min(fy), life_amt = sum(amt)), by = cid]
+  p <- merge(p, h, by = "cid", all.x = TRUE)
+  p <- merge(p, gfy[fy == t, .(cid, amt_t = amt, rec_t = recurring)], by = "cid", all.x = TRUE)
+  p <- merge(p, cm_fy[fy == t, .(cid, n_sol)], by = "cid", all.x = TRUE)
+  p <- merge(p, pv_fy[fy == t, .(cid, titles)], by = "cid", all.x = TRUE)
+  p[, `:=`(t = t, y = cid %chin% gfy[fy == t + 1, cid])]
+}))
+for (v in c("amt_t", "n_years_5", "n_sol", "titles", "life_amt")) set(panel, which(is.na(panel[[v]])), v, 0)
+panel[is.na(rec_t), rec_t := FALSE]
+panel[, gave_t := amt_t > 0]
+panel[, recency := factor(fcase(
+  is.na(last_fy), "Never gave", last_fy == t, "Gave this year", t - last_fy == 1, "Missed 1 yr",
+  t - last_fy <= 4, "Missed 2–4 yrs", t - last_fy <= 10, "Missed 5–10 yrs", default = "Missed 11+ yrs"),
+  levels = c("Gave this year", "Missed 1 yr", "Missed 2–4 yrs", "Missed 5–10 yrs", "Missed 11+ yrs", "Never gave"))]
+```
+
+## When did they last give?
+
+**What this shows:** each bar is a group of people, grouped by how long ago they last gave. Bar height is the share of that group who gave the following year.
+
+```{r recency-plot, fig.height=3.6}
+rec_tab <- panel[, .(rate = mean(y)), by = recency]
+ggplot(rec_tab, aes(recency, rate)) +
+  geom_col(fill = pal["blue"], width = 0.65) +
+  geom_text(aes(label = pct(rate)), vjust = -0.3, size = 3) +
+  scale_y_continuous(labels = percent, limits = c(0, 1)) +
+  scale_x_discrete(labels = label_wrap(10)) +
+  labs(title = "People who gave recently are far more likely to give again",
+       subtitle = "Share who give next year, by how long ago they last gave",
+       x = "Time since last gift", y = "Gave next year")
+```
+
+It's a **cliff**: after missing even one year the chance of giving drops to about 3%, the same as someone gone for a decade.
+
+"Never gave" looks oddly high (8%). Some people only appear in the file *because* they made their first gift (the record-creation problem from the leakage section). Before modeling, we should confirm with PBS Utah when each record was created.
+
+## Gift type, frequency and amount (this year's donors)
+
+**What this shows:** among people who gave this year, the share who gave again, split three ways: how many of the last 5 years they gave (left), how much they gave this year (middle), and whether the gift was one-time or recurring (right).
+
+```{r donor-features, fig.height=3.8, fig.width=10}
+dn <- panel[gave_t == TRUE]
+dn[, amt_band := cut(amt_t, c(0, 60, 120, 250, 1000, Inf), labels = c("≤60", "61–120", "121–250", "251–1K", ">1K"))]
+p1 <- dn[, .(rate = mean(y)), by = .(x = factor(n_years_5))][, panel := "Years given (of last 5)"]
+p2 <- dn[, .(rate = mean(y)), by = .(x = amt_band)][, panel := "Amount given this year ($)"]
+p3 <- dn[, .(rate = mean(y)), by = .(x = ifelse(rec_t, "Recurring", "One-time"))][, panel := "Gift type"]
+pp <- rbind(p1, p2, p3); pp[, x := factor(x, unique(c(levels(p1$x), levels(p2$x), "One-time", "Recurring")))]
+ggplot(pp, aes(x, rate)) +
+  geom_col(fill = pal["blue"], width = 0.7) +
+  geom_text(aes(label = pct(rate, 0)), vjust = -0.3, size = 3) +
+  facet_wrap(~panel, scales = "free_x") +
+  scale_y_continuous(labels = percent, limits = c(0, 1)) +
+  labs(title = "Among this year's donors, who gives again?",
+       subtitle = "Share who give next year, by years given, amount and gift type", x = NULL, y = "Gave next year")
+```
+
+- **Recurring donors almost always return** (92%, vs 51% for one-time donors). This is the strongest signal.
+- **More years of giving means a higher return rate** (71% → 83%).
+- **Amount isn't a straight line:** $61–$250 donors return most, so we'll bin amount rather than treat it as a straight line.
+
+## Lifetime giving
+
+**What this shows:** among people who have given before, they are split into five equal groups by lifetime dollars (1 = lowest). Bar height is the share who gave next year, and the label under each percent is that group's median lifetime giving.
+
+```{r quintile, fig.height=3.6}
+pd <- panel[!is.na(last_fy)]
+pd[, life_q := ceiling(5 * frank(life_amt, ties.method = "first") / .N)]
+qt <- pd[, .(median_lifetime = dollar(median(life_amt), accuracy = 1), rate = mean(y)), by = life_q][order(life_q)]
+ggplot(qt, aes(factor(life_q), rate)) +
+  geom_col(fill = pal["blue"], width = 0.65) +
+  geom_text(aes(label = paste0(pct(rate, 0), "\n", median_lifetime)), vjust = -0.2, size = 3) +
+  scale_y_continuous(labels = percent, limits = c(0, 1)) +
+  labs(title = "People with more lifetime giving are more likely to give again",
+       subtitle = "Share who give next year, by lifetime-giving group (past donors only)",
+       x = "Lifetime-giving group (1 = lowest, 5 = highest)", y = "Gave next year")
+```
+
+The rate climbs from `r pct(qt[life_q == 1, rate], 0)` to `r pct(qt[life_q == 5, rate], 0)`. We use lifetime dollars *to date*, rebuilt from payments, not the snapshot field.
+
+## Past donors only
+
+```{r unite-only-prior}
+# people whose first gift is in the current system (FY2021+)
+ug <- unique(g_unite[, .(cid, fy)])
+fst <- ug[, .(f = min(fy)), by = cid][f <= 2025]
+grid <- fst[, .(fy = f:2025), by = cid]
+grid[, y := !is.na(ug[.(grid$cid, grid$fy + 1L), on = .(cid, fy), x.fy])]
+```
+
+If we only look at people who have already given, the question becomes retention. Across the full history, `r pct(mean(pd$y), 0)` give the next year, because many people on file last gave years ago. Starting each person at their first gift in the current system gives a more balanced `r pct(mean(grid$y), 0)`. The second view is friendlier for a first model but hides lapsed donors and acquisition, so we judge the model on all groups.
+
+**Takeaway.** Once someone stops giving, they rarely come back, and monthly donors almost always stay. So past giving drives the model.
+
+# Other signals: demographics, campaigns, Passport
+
+## Demographics
+
+**What this shows:** whether age, state or marital status changes the chance of giving in FY2026. We look at two groups separately: people who gave in FY25 (top row) and people who didn't (bottom row). Each bar shows how many **percentage points more (up) or less (down)** likely a group is than the average for its row. Bars near zero mean the characteristic makes little difference.
+
+```{r demo, fig.height=4.6, fig.width=10}
+d25 <- panel[t == 2025]
+d25[, seg := ifelse(gave_t, "Gave in FY25", "Did not give in FY25")]
+d25[, age_band := cut(age, c(0, 40, 50, 60, 70, 80, 100), labels = c("<40", "40s", "50s", "60s", "70s", "80+"))]
+demo <- rbind(
+  d25[!is.na(age_band), .(rate = mean(y), n = .N), by = .(seg, level = age_band)][, var := "Age"],
+  d25[, .(rate = mean(y), n = .N), by = .(seg, level = ifelse(address_state == "UT", "Utah", "Out of state"))][, var := "State"],
+  d25[, .(rate = mean(y), n = .N), by = .(seg, level = ifelse(is.na(marital_status), "No spouse", "Married"))][, var := "Marital status"])
+base <- d25[, .(base = mean(y)), by = seg]
+demo <- merge(demo, base, by = "seg")
+demo[, diff := (rate - base) * 100]
+lev <- c("Gave in FY25", "Did not give in FY25")
+base_by_seg <- setNames(base$base, base$seg)
+demo[, seg := factor(seg, lev, paste0(lev, "\n(", pct(base_by_seg[lev], 0), " gave in FY26)"))]
+demo[, var := factor(var, c("Age", "State", "Marital status"))]
+ggplot(demo, aes(level, diff, fill = seg)) +
+  geom_hline(yintercept = 0, color = "grey40") +
+  geom_col(width = 0.7) +
+  geom_text(aes(label = sprintf("%+.1f", diff), vjust = ifelse(diff >= 0, -0.4, 1.3)), size = 3) +
+  facet_grid(seg ~ var, scales = "free_x", space = "free_x") +
+  scale_fill_manual(values = unname(pal[c("blue", "orange")]), guide = "none") +
+  scale_y_continuous(limits = c(-12, 12), breaks = seq(-10, 10, 5)) +
+  labs(title = "Age, state and marital status move the odds of giving only a few points",
+       subtitle = "Percentage points above (+) or below (-) the average chance of giving in FY2026, within each row",
+       x = NULL, y = "Points vs row average") +
+  theme(strip.text.y = element_text(angle = 0, hjust = 0))
+```
+
+**Reading it:** among people who gave in FY25 (top row), every bar is within about half a point of the average, so demographics tell us almost nothing. Among people who didn't (bottom row, where only about 7% give), a few groups stand out: married people (+3.2 points), people under 40 (+2.6) and out-of-state residents (−1.9). Those are real but small shifts, so demographics are supporting features at best.
+
+**Takeaway.** Demographics are minor, supporting features.
+
+## Campaigns
+
+**What this shows:** the share of campaign recipients who responded, by channel. The label gives the number of recipients (n).
+
+```{r method-rr, fig.height=3.4}
+cmm <- merge(cm_dedup, codes[, .(marketing_code, communication_method)], by = "marketing_code", all.x = TRUE)
+mrr <- cmm[, .(members = .N, rr = mean(responded)), by = communication_method][order(rr)]
+mrr[, communication_method := factor(communication_method, communication_method)]
+ggplot(mrr, aes(rr, communication_method)) +
+  geom_col(fill = pal["blue"], width = 0.65) +
+  geom_text(aes(label = paste0(pct(rr, 2), "  (n=", comma(members), ")")), hjust = -0.05, size = 3) +
+  scale_x_continuous(labels = percent, expand = expansion(mult = c(0, 0.45))) +
+  labs(title = "Campaign response rates are low in every channel", subtitle = "Share of recipients who responded, by channel",
+       x = "Response rate", y = NULL)
+```
+
+Every channel is under 2%. Mail and Digital do best among the real channels, and Phone and In-Person are too small to trust. Who got which channel wasn't random, so this doesn't prove one channel works better.
+
+**What this shows:** FY2026 giving by how many FY2026 campaigns a person was in. If campaigns were harmless to use as features, the rates would not jump to 0% and 100%.
+
+```{r same-year-leak}
+same <- merge(con[, .(cid = constituent_id, gave25, gave26)], cm_fy[fy == 2026, .(cid, n_sol26 = n_sol)], all.x = TRUE)
+same[is.na(n_sol26), n_sol26 := 0]
+same[, campaigns_FY26 := cut(n_sol26, c(-1, 0, 5, 30, Inf), labels = c("0", "1–5", "6–30", "31+"))]
+dcast(same[, .(rate = pct(mean(gave26))), by = .(group = ifelse(gave25, "FY25 donor", "FY25 non-donor"), campaigns_FY26)],
+      group ~ campaigns_FY26, value.var = "rate") |>
+  kable(caption = "Share who gave in FY2026, by number of FY2026 campaigns (columns)")
+```
+
+**Same-year campaign data leaks the answer.** Non-donors in zero FY2026 campaigns gave at 0.1%, and those in 31+ gave at 100%. No mailing list is that good: campaign records are partly created *when a gift comes in*. So we only use **last year's** campaigns as features.
+
+**What this shows:** the share who give next year, depending on whether they were in any campaign this year. The left panel is people who gave this year, the right is people who didn't.
+
+```{r prior-sol, fig.height=3.2}
+panel[, any_campaign := ifelse(n_sol > 0, "In 1+ campaigns", "No campaigns")]
+ps <- panel[, .(rate = mean(y)), by = .(seg = ifelse(gave_t, "Gave this year", "Didn't give this year"), any_campaign)]
+ggplot(ps, aes(any_campaign, rate, fill = seg)) +
+  geom_col(width = 0.6) + facet_wrap(~seg, scales = "free_y") +
+  geom_text(aes(label = pct(rate)), vjust = -0.3, size = 3) +
+  scale_fill_manual(values = unname(pal[c("orange", "blue")]), guide = "none") +
+  scale_y_continuous(labels = percent, expand = expansion(mult = c(0, 0.15))) +
+  labs(title = "Does being in a campaign this year predict giving next year?",
+       subtitle = "Share who give next year, by whether they were in any campaign this year", x = NULL, y = "Gave next year")
+```
+
+Non-donors who were in a campaign give more often next year (about 8% vs 5%). For donors it's the reverse, probably because auto-renewing sustainers rarely get solicited.
+
+**Takeaway.** Campaign data helps predict giving but can't explain it. People who were solicited may have been the likely givers to begin with.
+
+## Passport viewing
+
+Passport (PBS streaming) is a member perk, so viewers are mostly people who already give. A simple watched / didn't-watch split isn't enough to judge it, so we test two ideas that fundraisers would actually care about: does **how much** someone watches, or **a drop in viewing**, predict that a current donor will lapse?
+
+```{r passport-prep}
+pn <- merge(panel[t >= 2022], pv_fy[, .(cid, t = fy + 1L, titles_prev = titles)], by = c("cid", "t"), all.x = TRUE)
+pn[is.na(titles_prev), titles_prev := 0]            # Passport data starts FY2021, so year-over-year needs t >= 2022
+pn[, `:=`(lapse = !y, group = ifelse(rec_t, "Recurring donors", "One-time donors"))]
+cur <- pn[gave_t == TRUE]
+cur[, band := cut(titles, c(-1, 0, 3, 10, Inf), labels = c("None", "1–3 titles", "4–10 titles", "11+ titles"))]
+cur[, change := factor(fcase(titles_prev == 0 & titles == 0, "Not watching\neither year",
+                             titles_prev == 0, "Started\nwatching",
+                             titles == 0, "Stopped\nwatching",
+                             titles <= 0.5 * titles_prev, "Watching less\n(down 50%+)",
+                             default = "Watching same\nor more"),
+                       levels = c("Not watching\neither year", "Started\nwatching", "Watching same\nor more",
+                                  "Watching less\n(down 50%+)", "Stopped\nwatching"))]
+```
+
+**What this shows:** among people who gave this year, each bar is a group of donors by how many Passport titles they watched this year. Bar height is the share who did **not** give the next year (lapsed). We split recurring and one-time donors because recurring donors almost never lapse. If heavy viewers were safer, the bars would fall from left to right.
+
+```{r passport-intensity, fig.height=3.8, fig.width=9}
+ci <- cur[, .(lapse = mean(lapse), n = .N), by = .(group, band)]
+ggplot(ci, aes(band, lapse)) +
+  geom_col(fill = pal["blue"], width = 0.65) +
+  geom_text(aes(label = paste0(pct(lapse, 0), "\n(n=", comma(n), ")")), vjust = -0.2, size = 3) +
+  facet_wrap(~group) +
+  scale_y_continuous(labels = percent, limits = c(0, 0.65)) +
+  labs(title = "Watching more Passport titles does not make current donors less likely to lapse",
+       subtitle = "Share of this year's donors who did not give next year, by titles watched this year (FY2022–FY2025)",
+       x = "Passport titles watched this year", y = "Lapsed (did not give next year)")
+```
+
+**What this shows:** the same lapse rate, grouped by how viewing *changed* from last year to this year. If a drop in viewing warned of a lapse, the bars on the right would be taller.
+
+```{r passport-change, fig.height=3.8, fig.width=10}
+cc <- cur[, .(lapse = mean(lapse), n = .N), by = .(group, change)]
+ggplot(cc, aes(change, lapse)) +
+  geom_col(fill = pal["orange"], width = 0.65) +
+  geom_text(aes(label = paste0(pct(lapse, 0), "\n(n=", comma(n), ")")), vjust = -0.2, size = 3) +
+  facet_wrap(~group) +
+  scale_y_continuous(labels = percent, limits = c(0, 0.65)) +
+  labs(title = "A drop in Passport viewing does not warn that a donor is about to lapse",
+       subtitle = "Share of this year's donors who did not give next year, by change in titles watched vs last year",
+       x = "Change in viewing vs last year", y = "Lapsed (did not give next year)")
+```
+
+**What this shows:** a fairer test than eyeballing bars. We fit a simple model with past-giving features only, then add the Passport features (titles watched, watching at all, last year's titles, stopped, dropped 50%+). We train on FY2022–FY2024 and test on FY2025→26. **AUC** is how well the model ranks people (0.5 = coin flip, 1 = perfect), so a useful feature should raise it. The p-value tests whether the Passport features add anything at all.
+
+```{r passport-lift}
+auc <- function(p, y) { r <- frank(p); n1 <- sum(y); (sum(r[y]) - n1 * (n1 + 1) / 2) / (n1 * (length(y) - n1)) }
+pn[, `:=`(lamt = log1p(amt_t), llife = log1p(life_amt), anysol = n_sol > 0, ltn = log1p(titles), viewing = titles > 0,
+          ltp = log1p(titles_prev), stopped = titles_prev > 0 & titles == 0,
+          dropped = titles_prev > 0 & titles > 0 & titles <= 0.5 * titles_prev)]
+lift <- function(d, base_f, who) {
+  tr <- d[t <= 2024]; te <- d[t == 2025]
+  m0 <- glm(base_f, binomial, tr)
+  m1 <- glm(update(base_f, . ~ . + ltn + viewing + ltp + stopped + dropped), binomial, tr)
+  data.table(group = who, test_people = comma(nrow(te)),
+             auc_past_giving_only = round(auc(predict(m0, te, type = "response"), te$y), 3),
+             auc_plus_passport = round(auc(predict(m1, te, type = "response"), te$y), 3),
+             p_value = signif(anova(m0, m1, test = "Chisq")$`Pr(>Chi)`[2], 2))
+}
+lt <- rbind(lift(pn[gave_t == TRUE], y ~ rec_t + n_years_5 + lamt + llife + anysol, "Current donors (predict who lapses)"),
+            lift(pn[gave_t == FALSE], y ~ recency + n_years_5 + llife + anysol, "Current non-donors (predict who gives)"))
+lt |> kable(col.names = c("Group", "People in test year", "AUC: past giving only", "AUC: + Passport", "p-value for Passport features"),
+            caption = "Does adding Passport viewing improve the ranking?")
+```
+
+```{r passport-numbers, include=FALSE}
+lapse_range <- cur[, .(lapse = mean(lapse)), by = .(group, band)][, .(lo = min(lapse), hi = max(lapse)), by = group]
+```
+
+Among current donors, lapse rates are flat across viewing levels (recurring donors stay within `r pct(lapse_range[group == "Recurring donors", lo], 1)`–`r pct(lapse_range[group == "Recurring donors", hi], 1)`, one-time donors within `r pct(lapse_range[group == "One-time donors", lo], 0)`–`r pct(lapse_range[group == "One-time donors", hi], 0)`), and they don't change with a drop or stop in viewing. Adding Passport features leaves AUC essentially unchanged for both donors and non-donors. So on this data, viewing intensity and decline do **not** predict lapse once past giving is known. A caveat: Passport only covers FY2021 onward, so we can follow at most a few years of viewing history.
+
+**Takeaway.** We tested whether more viewing, or a drop in viewing, predicts lapse among current donors, and it doesn't. So Passport stays out of the first model, though it may still help tailor messages to what people like to watch.
+
+# Officer outreach experiment
+
+**What this shows:** for officer-portfolio donors, how many there are, what share gave, and how their giving changed from the prior year. Rows are split by whether the officer program was live and whether the donor was contacted or held out.
+
+```{r cult}
+cult <- merge(cult, port, by = "portfolio_id")
+amt_lookup <- function(id, y, g = gfy_pay) { a <- g[.(id, y), on = .(cid, fy), amt]; fifelse(is.na(a), 0, a) }
+cult[, `:=`(amt_prev = amt_lookup(synthetic_id, fiscal_year - 1),
+            amt_now  = amt_lookup(synthetic_id, fiscal_year))]
+cult[, `:=`(gave_now = amt_now > 0, change = amt_now - amt_prev)]
+# sensitivity: also count soft credits as giving
+cult[, change_soft := amt_lookup(synthetic_id, fiscal_year, gfy) - amt_lookup(synthetic_id, fiscal_year - 1, gfy)]
+cult[, .(people = comma(.N), share_who_gave = pct(mean(gave_now)), avg_change_in_giving = dollar(mean(change), accuracy = 1)),
+     by = .(program = ifelse(program_adopted, "Program live", "Not live yet"),
+            group = ifelse(contacted, "Contacted", "Held out"))][order(program, group)] |>
+  kable(caption = "Giving by program status and contact group")
+
+# difference-in-differences with a bootstrap confidence interval
+did <- function(dt, outcome = "change") {
+  m <- dt[, .(m = mean(get(outcome))), by = .(program_adopted, contacted)]
+  (m[program_adopted & contacted, m] - m[program_adopted & !contacted, m]) -
+    (m[!program_adopted & contacted, m] - m[!program_adopted & !contacted, m])
+}
+set.seed(6813)
+ids  <- unique(cult$synthetic_id)
+boot <- replicate(1000, did(cult[data.table(synthetic_id = sample(ids, replace = TRUE)),
+                                 on = "synthetic_id", allow.cartesian = TRUE]))
+est <- did(cult); ci <- quantile(boot, c(.025, .975))
+est_soft <- did(cult, "change_soft")
+set.seed(6813)
+boot_soft <- replicate(1000, did(cult[data.table(synthetic_id = sample(ids, replace = TRUE)),
+                                      on = "synthetic_id", allow.cartesian = TRUE], "change_soft"))
+ci_soft <- quantile(boot_soft, c(.025, .975))
+```
+
+The cultivation file's `synthetic_id` is a real constituent ID (it matches `r pct(mean(unique(cult$synthetic_id) %chin% con$constituent_id), 0)` of them), so it joins to payment history. It is the one real experiment in the data: each year, 125 donors per officer are picked and **a random 25% are held out** (not contacted), and the program started at different times for different officers.
+
+- Almost everyone picked gives anyway (about 96–97%), contacted or not.
+- The estimated effect of contact is **`r dollar(est, accuracy = 1)` per person** (95% range: `r dollar(ci[1], accuracy = 1)` to `r dollar(ci[2], accuracy = 1)`). The range includes zero, so there's **no clear effect**. (Payment dollars only. Counting soft credits as giving gives `r dollar(est_soft, accuracy = 1)`, with a 95% range of `r dollar(ci_soft[1], accuracy = 1)` to `r dollar(ci_soft[2], accuracy = 1)`.)
+
+**Takeaway.** The experiment shows no clear benefit from contacting donors who would give anyway, so officers should focus where they can make a difference.
+
+# Households and soft credits
+
+**What this shows:** whether a person is more likely to give when their spouse gave. If spouses gave together, the two rows would differ.
+
+```{r household}
+sp <- con[!is.na(spouse_constituent_id), .(constituent_id, spouse_constituent_id, gave26)]
+sp <- merge(sp, con[, .(spouse_constituent_id = constituent_id, spouse_gave26 = gave26)], by = "spouse_constituent_id")
+sp[, .(people = comma(.N), share_who_gave_FY26 = pct(mean(gave26))), by = .(spouse_gave_FY26 = spouse_gave26)] |>
+  kable(caption = "Did the person give in FY2026, by whether their spouse did?")
+
+# household ID for grouped train/test splits: spouses share the lower of their two IDs
+con[, household_id := fifelse(is.na(spouse_constituent_id), constituent_id,
+                              pmin(constituent_id, spouse_constituent_id))]
+```
+
+**What this shows:** soft credits (recognition for a gift made through someone else), by the type of organization that received the hard credit.
+
+```{r soft}
+soft[, .(credits = comma(.N), people = comma(uniqueN(soft_credit_constituent_id)), dollars = dollar(sum(credit_amount))),
+     by = .(hard_credit_org_type)] |>
+  kable(caption = "Soft credits by organization type")
+```
+
+- **Spouses don't give together** in this data, which is unusual for real donor data and probably comes from how the synthetic data was made.
+- We created a `household_id` (`r comma(uniqueN(con$household_id))` households) so spouses can be kept on the same side of a split.
+- **Soft credits are small** (about 3,000 people, roughly 4,100 credits) and aren't revenue, but they count as giving for the person credited (see "Why soft credits count in the target").
+
+**Takeaway.** Each person gets their own prediction, but spouses stay together when splitting the data, and their scores get combined so a household is contacted once.
+
+# Modeling plan
+
+The findings above lead to this plan.
+
+- **Target and split.** Predict whether a person gives in the next fiscal year. Train on FY21→25 and test on FY25→26, splitting by time or by `household_id`, never randomly by row.
+- **Evaluation.** Report donors and non-donors separately, and focus on lift at the top of the list, since that's who fundraisers contact.
+- **Drop or rebuild.** Drop the sustainer flag, committed amount, giving group and major-donor class. Rebuild lifetime giving from payments and shift age back to each year. Use only last year's campaigns.
+- **Features to build.** Gave this year, years since last gift, years given (of last 5), recurring, binned amount, lifetime dollars to date, any campaign last year, age (shifted), Utah, married, got a soft credit this year.
+- **Not doing.** Adding soft credits to revenue totals (they count as giving, not revenue), summing legacy gifts after splitting them by person, or treating campaigns, Passport or officer assignment as causes.
+- **Open question for PBS Utah.** When was each constituent record created? Until we know, "never gave" people look better than they are.
+
+# Reproducibility
+
+```{r session-info}
+sessionInfo()
+```
